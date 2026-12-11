@@ -1,0 +1,23 @@
+# Virtual environments
+venv/
+.venv/
+
+# Secrets — never commit
+.env
+.env.*
+!.env.example
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local databases / runtime data (keep data/.gitkeep)
+data/*.db
+data/*.db-journal
+*.sqlite3
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
