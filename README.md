@@ -29,6 +29,7 @@ START -> writer -> critic --reflect_router--> writer  (if score < threshold && i
 - **Evaluation Node** (`critic` with `with_structured_output(CriticScore)`)
 - **Max-iteration guard** (`reflect_router`)
 - **Streaming intermediate drafts** via SSE polling + `BackgroundTasks`
+- **Token streaming**: the job run consumes LangGraph `astream_events`, captures per-token `on_chat_model_stream` output from the writer (and editor) LLM, persists partial text incrementally, and the SSE endpoint forwards each new text delta as a `token` event (the UI renders them live). In mock mode (no key) drafts appear whole — there are no LLM tokens to stream.
 - **Human-in-the-loop** stretch via `interrupt_before` + checkpoint
 
 ## Run
@@ -49,8 +50,7 @@ Without `GOOGLE_API_KEY`: writer produces deterministic improving drafts, critic
 - `POST /api/studio/create` **202** `{prompt, tone?, content_type?, max_iterations?, critic_threshold?}` →
   `{job_id, status:"pending"}` (BackgroundTasks)
 - `GET /api/studio/{job_id}` → job status + `drafts[]` + `final_content`
-- `GET /api/studio/{job_id}/stream` → `text/event-stream` (polls DB every 0.5s, emits `draft`/`critic`/`final`/
-  `completed`)
+- `GET /api/studio/{job_id}/stream` → `text/event-stream` (polls DB every 0.5s, emits `token` deltas as draft/final text grows, then `draft` (scored)/`final`/`completed`)
 - `POST /api/studio/{job_id}/approve` `{approved:bool, edits?:string}` → resume HITL or reject
 - `POST /api/studio/{job_id}/edit` — alias for approve with edits
 - `GET /api/studio/{job_id}/state` → checkpoint snapshot (`values` + `next`)

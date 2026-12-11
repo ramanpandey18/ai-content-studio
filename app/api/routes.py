@@ -2,12 +2,14 @@
 import asyncio
 import json
 import sqlite3
+import time
 import uuid
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
+from app.agents.nodes import _extract_llm_text
 from app.core import storage
 from app.core.config import has_gemini_key, settings
 from app.graph.builder import build_stateful_graph, graph
@@ -58,40 +60,116 @@ async def _run_graph_job(job_id: str):
         config = {"configurable": {"thread_id": job_id}}
         async with AsyncSqliteSaver.from_conn_string(settings.checkpoint_db_path) as checkpointer:
             g = build_stateful_graph(checkpointer)
-            async for event in g.astream(initial_state, config=config, stream_mode="values"):
-                drafts = event.get("drafts", [])
-                if drafts:
-                    stored = storage.get_job(job_id)
-                    stored_drafts = stored.get("drafts", []) if stored else []
-                    score = event.get("score", 0)
-                    feedback = event.get("feedback", "")
-                    suggestions = event.get("suggestions", [])
-                    curr_iter = event.get("iteration", 0)
-                    existing_map = {d.get("iteration"): d for d in stored_drafts}
-                    enriched = []
-                    for d in drafts:
-                        entry = dict(d)
-                        it = entry.get("iteration")
-                        if it in existing_map and existing_map[it].get("score") is not None:
-                            entry["score"] = existing_map[it].get("score")
-                            entry["feedback"] = existing_map[it].get("feedback")
-                            entry["suggestions"] = existing_map[it].get("suggestions", [])
-                        if it == curr_iter and score:
-                            entry["score"] = score
-                            entry["feedback"] = feedback
-                            entry["suggestions"] = suggestions
-                        enriched.append(entry)
-                    storage.update_job(
-                        job_id,
-                        drafts=enriched,
-                        iteration=curr_iter,
-                        score=score if score else None,
-                        feedback=feedback if feedback else None,
-                        suggestions=suggestions if suggestions else None,
-                    )
-                    if event.get("final_content"):
-                        storage.set_final(job_id, event["final_content"], status="awaiting_approval")
+
+            # --- Token streaming state ---
+            # astream_events gives per-token on_chat_model_stream events from
+            # the writer/editor LLMs. We buffer tokens, flush partial text to
+            # SQLite (throttled), and the SSE endpoint forwards the growth as
+            # `token` events. Accumulated state is rebuilt from node outputs
+            # (on_chain_end) so draft/score persistence works as before.
+            accumulated = dict(initial_state)
+            accumulated["drafts"] = []
+            token_buffer = ""
+            buffer_node = None
+            buffer_iteration = 0
+            last_flush_len = 0
+            last_flush_at = 0.0
+
+            def _flush_tokens(force: bool = False) -> None:
+                nonlocal last_flush_len, last_flush_at
+                if buffer_node is None or not token_buffer:
+                    return
+                now = time.monotonic()
+                if not force and len(token_buffer) - last_flush_len < 20 and now - last_flush_at < 0.1:
+                    return
+                if buffer_node == "writer":
+                    storage.upsert_streaming_draft(job_id, buffer_iteration, token_buffer)
+                else:  # editor: partial final content, status stays running
+                    storage.update_job(job_id, final_content=token_buffer)
+                last_flush_len = len(token_buffer)
+                last_flush_at = now
+
+            def _persist_drafts(state: dict) -> None:
+                drafts = state.get("drafts", [])
+                if not drafts:
+                    return
+                stored = storage.get_job(job_id)
+                stored_drafts = stored.get("drafts", []) if stored else []
+                score = state.get("score", 0)
+                feedback = state.get("feedback", "")
+                suggestions = state.get("suggestions", [])
+                curr_iter = state.get("iteration", 0)
+                existing_map = {d.get("iteration"): d for d in stored_drafts}
+                enriched = []
+                for d in drafts:
+                    entry = dict(d)
+                    it = entry.get("iteration")
+                    if it in existing_map and existing_map[it].get("score") is not None:
+                        entry["score"] = existing_map[it].get("score")
+                        entry["feedback"] = existing_map[it].get("feedback")
+                        entry["suggestions"] = existing_map[it].get("suggestions", [])
+                    if it == curr_iter and score:
+                        entry["score"] = score
+                        entry["feedback"] = feedback
+                        entry["suggestions"] = suggestions
+                    enriched.append(entry)
+                storage.update_job(
+                    job_id,
+                    drafts=enriched,
+                    iteration=curr_iter,
+                    score=score if score else None,
+                    feedback=feedback if feedback else None,
+                    suggestions=suggestions if suggestions else None,
+                )
+                if state.get("final_content"):
+                    storage.set_final(job_id, state["final_content"], status="awaiting_approval")
+
+            async for event in g.astream_events(initial_state, config=config, version="v2"):
+                etype = event.get("event", "")
+                name = event.get("name", "")
+                metadata = event.get("metadata") or {}
+
+                if etype == "on_chain_start" and name in ("writer", "editor"):
+                    _flush_tokens(force=True)
+                    buffer_node = name
+                    token_buffer = ""
+                    last_flush_len = 0
+                    last_flush_at = 0.0
+                    if name == "writer":
+                        buffer_iteration = int(accumulated.get("iteration", 0)) + 1
+
+                elif etype == "on_chat_model_stream":
+                    node = metadata.get("langgraph_node")
+                    if node in ("writer", "editor"):
+                        if buffer_node != node:
+                            buffer_node = node
+                            token_buffer = ""
+                            last_flush_len = 0
+                            last_flush_at = 0.0
+                            if node == "writer":
+                                buffer_iteration = int(accumulated.get("iteration", 0)) + 1
+                        chunk = (event.get("data") or {}).get("chunk")
+                        token_text = _extract_llm_text(getattr(chunk, "content", None)) if chunk is not None else ""
+                        if token_text:
+                            token_buffer += token_text
+                            _flush_tokens()
+
+                elif etype == "on_chain_end" and name in ("writer", "critic", "editor"):
+                    if buffer_node == name:
+                        _flush_tokens(force=True)
+                        buffer_node = None
+                        token_buffer = ""
+                    output = (event.get("data") or {}).get("output") or {}
+                    if isinstance(output, dict):
+                        for key, value in output.items():
+                            if key == "drafts":
+                                accumulated.setdefault("drafts", []).extend(value or [])
+                            else:
+                                accumulated[key] = value
+                        _persist_drafts(accumulated)
                 await asyncio.sleep(0)
+
+            _flush_tokens(force=True)
 
             snapshot = await g.aget_state(config)
             if snapshot and snapshot.next:
@@ -210,7 +288,9 @@ async def stream_job(job_id: str):
         raise HTTPException(status_code=404, detail="Job not found")
 
     async def gen():
-        last_sent = -1
+        sent_text: dict[int, str] = {}
+        completed_sent: set[int] = set()
+        sent_final_len = 0
         last_status = None
         for _ in range(300):
             cur = storage.get_job(job_id)
@@ -220,17 +300,46 @@ async def stream_job(job_id: str):
             drafts = cur.get("drafts", []) or []
             status = cur.get("status", "")
             for idx, d in enumerate(drafts):
-                if idx > last_sent:
+                text = d.get("draft", "") or ""
+                prev_text = sent_text.get(idx, "")
+                if text and text != prev_text:
+                    # Token streaming: forward only the newly added text.
+                    delta = text[len(prev_text):] if text.startswith(prev_text) else text
                     payload = {
-                        "type": "critic" if d.get("score") is not None else "draft",
+                        "type": "token",
+                        "node": "writer",
                         "iteration": d.get("iteration"),
-                        "draft": d.get("draft", "")[:4000],
+                        "token": delta,
+                        "draft": text[:8000],
+                    }
+                    yield f"event: token\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                    sent_text[idx] = text
+                if d.get("score") is not None and idx not in completed_sent:
+                    payload = {
+                        "type": "critic",
+                        "iteration": d.get("iteration"),
+                        "draft": text[:4000],
                         "score": d.get("score"),
                         "feedback": d.get("feedback"),
                         "suggestions": d.get("suggestions", []),
                     }
                     yield f"event: draft\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
-                    last_sent = idx
+                    completed_sent.add(idx)
+            # Editor tokens: stream partial final_content while still running.
+            final_now = cur.get("final_content") or ""
+            if status == "running" and len(final_now) > sent_final_len:
+                # Editor buffer only grows during its run, so the delta is a suffix.
+                delta = final_now[sent_final_len:]
+                payload = {
+                    "type": "token",
+                    "node": "editor",
+                    "token": delta,
+                    "final_content": final_now[:8000],
+                }
+                yield f"event: token\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                sent_final_len = len(final_now)
+            elif status in ("awaiting_approval", "completed"):
+                sent_final_len = len(final_now)
             if status != last_status:
                 if status == "awaiting_approval" and cur.get("final_content"):
                     payload = {
@@ -250,7 +359,7 @@ async def stream_job(job_id: str):
             if status in ("completed", "failed"):
                 yield "data: [DONE]\n\n"
                 break
-            if status == "awaiting_approval" and last_sent >= len(drafts) - 1:
+            if status == "awaiting_approval":
                 await asyncio.sleep(0.5)
                 continue
             await asyncio.sleep(0.5)

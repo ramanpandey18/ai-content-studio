@@ -212,7 +212,7 @@
 
     <div class="diagram">START → writer → critic ──reflect_router──→ writer (if score&lt;8 && iter&lt;3) ↻ cycle<br>
         └──→ editor → human_approval (interrupt_before) → END<br>
-        Threshold=8, Max=3, Guard prevents infinite loop. SSE streams drafts via polling.
+            Threshold=8, Max=3, Guard prevents infinite loop. SSE streams writer tokens, then scored drafts.
     </div>
 
     <div class="grid" style="margin-top:16px">
@@ -349,8 +349,30 @@
         const out = document.getElementById('streamOut');
         out.innerHTML = '';
         es = new EventSource('/api/studio/' + id + '/stream');
+        es.addEventListener('token', e => {
+            const d = JSON.parse(e.data);
+            if (d.node === 'editor') {
+                const box = document.getElementById('finalBox');
+                box.innerHTML = `<div class="draft final"><h4>Editor (streaming…)</h4><div class="live-final" style="white-space:pre-wrap;font-size:13px">${esc(d.final_content || '')}</div></div>`;
+                document.getElementById('editBox').value = d.final_content || '';
+                return;
+            }
+            let live = document.getElementById('live-draft-' + d.iteration);
+            if (!live) {
+                live = document.createElement('div');
+                live.className = 'draft';
+                live.id = 'live-draft-' + d.iteration;
+                live.innerHTML = `<h4>Iteration ${d.iteration} — streaming…</h4><div class="live-text" style="white-space:pre-wrap;font-size:13px;max-height:300px;overflow:auto"></div>`;
+                out.appendChild(live);
+            }
+            const textEl = live.querySelector('.live-text');
+            textEl.textContent += d.token || '';
+            textEl.scrollTop = textEl.scrollHeight;
+        });
         es.addEventListener('draft', e => {
             const d = JSON.parse(e.data);
+            const live = document.getElementById('live-draft-' + d.iteration);
+            if (live) live.remove();
             const div = document.createElement('div');
             div.className = 'draft';
             div.innerHTML = `<h4>Iteration ${d.iteration} ${d.score != null ? `<span class="score">— Score ${d.score}/10 ${d.score >= 8 ? '✅' : '↻'}</span>` : ''}</h4>

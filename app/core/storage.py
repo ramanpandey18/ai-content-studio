@@ -180,6 +180,25 @@ def append_draft(job_id: str, draft_entry: Dict) -> bool:
     return update_job(job_id, **fields)
 
 
+def upsert_streaming_draft(job_id: str, iteration: int, draft_text: str) -> bool:
+    """Insert or replace the in-progress draft for one iteration.
+
+    Used by token streaming: partial writer output is persisted as tokens
+    arrive so the SSE endpoint can forward the growth to clients.
+    """
+    job = get_job(job_id)
+    if not job:
+        return False
+    drafts = job.get("drafts") or []
+    for entry in drafts:
+        if entry.get("iteration") == iteration:
+            entry["draft"] = draft_text
+            break
+    else:
+        drafts.append({"iteration": iteration, "draft": draft_text})
+    return update_job(job_id, drafts=drafts, iteration=iteration)
+
+
 def set_final(job_id: str, final_content: str, status: str = "completed") -> bool:
     return update_job(job_id, final_content=final_content, status=status)
 
