@@ -80,3 +80,38 @@ curl -X POST http://localhost:8002/api/studio/job-abc12345/approve -H "Content-T
 - `research_assistant` 8000 (sequential)
 - `customer_support_triage` 8001 (router + handoff)
 - `content_creation_studio` **8002** (reflection loop)
+
+## Systems used
+
+- Python 3.11
+- FastAPI
+- Uvicorn
+- Pydantic / pydantic-settings
+- LangGraph
+- LangChain / langchain-core
+- Gemini chat model (structured output + token streaming)
+- LangGraph AsyncSqliteSaver (checkpoints)
+- SQLite (aiosqlite)
+- SSE (sse-starlette)
+- HTML / CSS / JavaScript (minimal UI)
+- BackgroundTasks
+- pytest / httpx
+
+Not used here: embeddings/vector DB, MCP, Docker.
+
+## Run & test (short)
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env   # add GOOGLE_API_KEY (mock fallback works without)
+uvicorn app.main:app --reload --port 8002
+```
+
+```bash
+curl http://localhost:8002/api/health
+curl -X POST http://localhost:8002/api/studio/create -H "Content-Type: application/json" \
+  -d '{"prompt":"Write a blog about LangGraph reflection loops","max_iterations":3,"critic_threshold":8}'
+curl -N http://localhost:8002/api/studio/<job_id>/stream
+python -m pytest tests/ -q
+```
